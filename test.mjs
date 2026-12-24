@@ -1,112 +1,136 @@
-// Headless verification for BotArena.
-// Extracts the exact simulation core shipped inside index.html and tests:
-// determinism, seed sensitivity, replay (seed + input log) hash equality,
-// strategy effects, and round settlement. Run: node test.mjs
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+// BotArena verification: extracts the exact sim core shipped in game/index.html
+// (between the SIM CORE markers) and checks the sealed-bid rules end to end.
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const html = readFileSync(join(here, "index.html"), "utf8");
-const start = html.indexOf("/* ================= SIM CORE START =================");
-const end = html.indexOf("/* ================= SIM CORE END ================= */");
-if (start < 0 || end < 0) { console.error("FAIL: sim core markers not found"); process.exit(1); }
+const html = readFileSync(new URL('./game/index.html', import.meta.url), 'utf8');
+const start = html.indexOf('/*SIM CORE START*/');
+const end = html.indexOf('/*SIM CORE END*/');
+assert.ok(start >= 0 && end > start, 'sim core markers present');
 const core = html.slice(start, end);
 const api = new Function(core + `
-  return { createSim, stepSim, applyEvent, hashState, runReplay, nextRound, PRESETS, ROUND_TICKS };
-`)();
-const { createSim, stepSim, applyEvent, hashState, runReplay, PRESETS, ROUND_TICKS } = api;
+  return { createSeededOrders, isValidBid, bidRejectionReason, BUILT_IN_BOTS,
+           runSealedBidDuel, exportDuelLog, importDuelLog,
+           computeLeaderboard, compareBotVersions };`)();
 
-let passed = 0, failed = 0;
-function check(name, cond, detail = "") {
-  if (cond) { passed++; console.log("PASS  " + name + (detail ? "  (" + detail + ")" : "")); }
-  else { failed++; console.log("FAIL  " + name + (detail ? "  (" + detail + ")" : "")); }
-}
-function run(seed, strategies, ticks) {
-  const s = createSim(seed, strategies);
-  for (let t = 0; t < ticks; t++) stepSim(s);
-  return s;
-}
-const S = [PRESETS.Balanced, PRESETS.Kiter];
+let passed = 0;
+function check(name, fn) { fn(); passed++; console.log('ok -', name); }
 
-// 1. Determinism: same seed + strategies => identical hash after 3600 ticks.
-const a = run(20261228, S, 3600), b = run(20261228, S, 3600);
-check("determinism: same seed/strategies => same hash",
-      hashState(a) === hashState(b), hashState(a));
+check('orders: 30 per leg, size 1-5, ceiling 8-28, cost 3/unit', () => {
+  for (const seed of [1, 42, 20261228, 987654]) {
+    const orders = api.createSeededOrders(seed);
+    assert.equal(orders.length, 30);
+    for (const o of orders) {
+      assert.ok(o.size >= 1 && o.size <= 5);
+      assert.ok(o.ceiling >= 8 && o.ceiling <= 28);
+      assert.equal(o.cost, o.size * 3);
+    }
+  }
+});
 
-// 2. Seed sensitivity: different seed => different hash.
-const c = run(42, S, 3600);
-check("seed sensitivity: different seed => different hash",
-      hashState(c) !== hashState(a), hashState(c));
+check('determinism: same seed + bots => identical log and hash', () => {
+  const d1 = api.runSealedBidDuel(20261228, 'sprint', 'taktik');
+  const d2 = api.runSealedBidDuel(20261228, 'sprint', 'taktik');
+  assert.equal(d1.hash, d2.hash);
+  assert.deepEqual(d1.steps, d2.steps);
+  assert.match(d1.hash, /^[0-9a-f]{12}$/);
+});
 
-// 3. Replay: live run with mid-match input events, then re-simulate from
-//    seed + input log only; final hashes must match exactly.
-const live = createSim(777, [{ ...PRESETS.Brawler }, { ...PRESETS.Sniper }]);
-const events = [
-  { tick: 600,  type: "strategy", bot: 0, params: { ...PRESETS.Berserker } },
-  { tick: 900,  type: "pause" },
-  { tick: 901,  type: "resume" },
-  { tick: 1200, type: "speed", value: 2 },
-  { tick: 1800, type: "strategy", bot: 1, params: { ...PRESETS.Kiter } },
-];
-let ei = 0;
-while (live.tick < 4200) {
-  while (ei < events.length && events[ei].tick <= live.tick) applyEvent(live, events[ei++]);
-  stepSim(live);
-}
-const replay = {
-  app: "BotArena", version: 1, seed: 777,
-  initialStrategies: [{ ...PRESETS.Brawler }, { ...PRESETS.Sniper }],
-  events, finalTick: live.tick, finalHash: hashState(live),
-};
-const verified = runReplay(JSON.parse(JSON.stringify(replay)));
-check("replay: seed + input log reproduces final hash",
-      hashState(verified) === replay.finalHash, replay.finalHash);
+check('seed sensitivity: different seed => different orders', () => {
+  assert.notDeepEqual(api.createSeededOrders(1), api.createSeededOrders(2));
+});
 
-// 4. Tampered replay must NOT verify (hash check actually catches changes).
-const tampered = JSON.parse(JSON.stringify(replay));
-tampered.events[0].params.aggression = 0.1;
-check("replay: tampered input log fails verification",
-      hashState(runReplay(tampered)) !== replay.finalHash);
+check('bid validity boundaries', () => {
+  const order = { size: 2, ceiling: 14, cost: 6 };
+  assert.equal(api.isValidBid(6, order, 24), false, 'bid == cost is invalid');
+  assert.equal(api.isValidBid(7, order, 24), true);
+  assert.equal(api.isValidBid(14, order, 24), true, 'bid == ceiling is valid');
+  assert.equal(api.isValidBid(15, order, 24), false);
+  assert.equal(api.isValidBid(7.5, order, 24), false, 'non-integer invalid');
+  assert.equal(api.isValidBid(7, order, 1), false, 'capacity too small');
+  assert.equal(api.isValidBid(null, order, 24), false, 'pass is not a bid');
+});
 
-// 5. Strategy matters: same seed, different matchups => different outcomes.
-const m1 = run(99, [PRESETS.Brawler, PRESETS.Brawler], 3600);
-const m2 = run(99, [PRESETS.Sniper, PRESETS.Sniper], 3600);
-check("strategies change the fight", hashState(m1) !== hashState(m2),
-      "brawler hp " + m1.bots.map(x => Math.ceil(x.hp)).join("/") +
-      " vs sniper hp " + m2.bots.map(x => Math.ceil(x.hp)).join("/"));
+check('duel structure: 60 steps, seats swap, capacity resets, scores add up', () => {
+  const d = api.runSealedBidDuel(777, 'marge', 'ledger');
+  assert.equal(d.steps.length, 60);
+  assert.ok(d.steps.slice(0, 30).every((s) => s.leg === 0 && s.seat1 === 'A'));
+  assert.ok(d.steps.slice(30).every((s) => s.leg === 1 && s.seat1 === 'B'));
+  assert.deepEqual(
+    d.steps.slice(0, 30).map((s) => s.orderIndex),
+    d.steps.slice(30).map((s) => s.orderIndex), 'same order sequence both legs');
+  for (const s of d.steps) {
+    assert.ok(s.capacityA >= 0 && s.capacityA <= 24);
+    assert.ok(s.capacityB >= 0 && s.capacityB <= 24);
+    if (s.winner) assert.equal(s.profit, (s.winner === 'A' ? s.bidA : s.bidB) - s.cost);
+  }
+  const sumA = d.steps.filter((s) => s.winner === 'A').reduce((n, s) => n + s.profit, 0);
+  const sumB = d.steps.filter((s) => s.winner === 'B').reduce((n, s) => n + s.profit, 0);
+  assert.equal(d.totals.A, sumA);
+  assert.equal(d.totals.B, sumB);
+  assert.equal(d.winner, d.totals.A > d.totals.B ? 'A' : d.totals.B > d.totals.A ? 'B' : 'draw');
+});
 
-// 6. Settlement: a round always ends (KO or timer) with a result and tally.
-const s6 = createSim(20261228, S);
-let guard = 0;
-while (!s6.finished && guard <= ROUND_TICKS + 5) { stepSim(s6); guard++; }
-check("settlement: round finishes with win/draw tally",
-      s6.finished && (s6.wins[0] + s6.wins[1] + s6.draws) === 1,
-      "result=" + s6.result + " after " + s6.roundTick + " ticks, hp " +
-      s6.bots.map(x => Math.ceil(x.hp)).join("/"));
+check('lowest valid bid wins; ties go to Seat 1 in each leg', () => {
+  // Sprint vs Sprint mirrors bids, so every contested order is a tie:
+  // leg 1 ties go to A (Seat 1), leg 2 ties go to B (Seat 1 after swap).
+  const d = api.runSealedBidDuel(20261228, 'sprint', 'sprint');
+  for (const s of d.steps) {
+    if (s.validA && s.validB && s.bidA === s.bidB) {
+      assert.equal(s.winner, s.leg === 0 ? 'A' : 'B');
+      assert.match(s.reason, /seat priority/);
+    }
+    if (s.validA && s.validB && s.bidA !== s.bidB) {
+      assert.equal(s.winner, s.bidA < s.bidB ? 'A' : 'B');
+    }
+  }
+  assert.ok(d.wins.A > 0 && d.wins.B > 0, 'both bots win their priority leg ties');
+});
 
-// 7. Bots actually fight: damage is dealt within one round.
-check("combat: damage dealt in a round",
-      s6.bots[0].hp < 100 || s6.bots[1].hp < 100);
+check('every built-in bot only bids legally or passes', () => {
+  for (const bot of api.BUILT_IN_BOTS) {
+    const d = api.runSealedBidDuel(31337, bot.id, 'taktik');
+    for (const s of d.steps) {
+      if (s.bidA !== null) assert.ok(s.validA, bot.id + ' bid ' + s.bidA + ' must be valid');
+    }
+  }
+});
 
-// 8. Multi-round replay including nextRound events.
-const live2 = createSim(31337, S);
-const ev2 = [{ tick: 2000, type: "nextRound" },
-             { tick: 2600, type: "strategy", bot: 1, params: { ...PRESETS.Brawler } }];
-let ej = 0;
-while (live2.tick < 5000) {
-  while (ej < ev2.length && ev2[ej].tick <= live2.tick) applyEvent(live2, ev2[ej++]);
-  stepSim(live2);
-}
-const replay2 = { app: "BotArena", version: 1, seed: 31337,
-                  initialStrategies: S.map(s => ({ ...s })), events: ev2,
-                  finalTick: live2.tick, finalHash: hashState(live2) };
-check("replay: multi-round with nextRound event reproduces hash",
-      hashState(runReplay(replay2)) === replay2.finalHash,
-      "round " + live2.round + ", wins " + live2.wins.join("-") + ", draws " + live2.draws);
+check('export/import round-trip verifies; tampered log rejected', () => {
+  const d = api.runSealedBidDuel(4242, 'zufall', 'ledger');
+  const back = api.importDuelLog(api.exportDuelLog(d));
+  assert.equal(back.hash, d.hash);
+  const tampered = JSON.parse(api.exportDuelLog(d));
+  tampered.totals.A += 100;
+  tampered.hash = '000000000000';
+  assert.throws(() => api.importDuelLog(JSON.stringify(tampered)), /hash mismatch/);
+});
 
-// 9. Hash format: 16 hex chars.
-check("hash format: 16 hex chars", /^[0-9a-f]{16}$/.test(hashState(a)));
+check('leaderboard: round-robin accounting is consistent', () => {
+  const { rows, duels } = api.computeLeaderboard(777, 6);
+  assert.equal(rows.length, api.BUILT_IN_BOTS.length);
+  assert.equal(duels, 10 * 6 * 2);
+  for (const r of rows) {
+    assert.equal(r.played, 4 * 6 * 2);
+    assert.equal(r.won + r.drawn + r.lost, r.played);
+    assert.equal(r.points, r.won * 3 + r.drawn);
+  }
+  const totalPoints = rows.reduce((n, r) => n + r.points, 0);
+  const decisive = rows.reduce((n, r) => n + r.won, 0);
+  const draws = rows.reduce((n, r) => n + r.drawn, 0) / 2;
+  assert.equal(totalPoints, decisive * 3 + draws * 2);
+  for (let i = 1; i < rows.length; i++) assert.ok(rows[i - 1].points >= rows[i].points);
+});
 
-console.log("\n" + passed + " passed, " + failed + " failed");
-process.exit(failed ? 1 : 0);
+check('version comparison: same opponents/seeds, changed orders listed', () => {
+  const cmp = api.compareBotVersions('taktik', 4242, 16);
+  assert.equal(cmp.opponents.length, 3);
+  assert.equal(cmp.summary[1].duels, 48);
+  assert.equal(cmp.summary[2].duels, 48);
+  assert.ok(cmp.changedOrders.length > 0, 'v2 tweak changes some orders');
+  for (const c of cmp.changedOrders) {
+    assert.ok(c.outV1 !== c.outV2 || c.bidV1 !== c.bidV2);
+  }
+});
+
+console.log(`\n${passed} passed, 0 failed`);

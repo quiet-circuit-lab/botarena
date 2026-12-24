@@ -1,55 +1,19 @@
-# BUILD_LOG — BotArena
+# Build log
 
-Local build record for the make.fun bounty
-"Build BotArena: a replayable duel arena for autonomous bots"
-(https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b).
-Built locally only: no registration, login, submission, wallet, or payment.
-This log records decisions and verification; it is not a session transcript.
-
-## Key decisions
-
-1. **Single-file `index.html`, zero dependencies.** A judge can open it
-   directly; nothing to install, no network calls, no paid services.
-2. **Sim core isolated between `SIM CORE` markers.** Pure deterministic
-   code: fixed 60 Hz timestep, mulberry32 PRNG with state inside the sim,
-   no `Date` / `Math.random` / DOM. `test.mjs` extracts this exact code
-   from the shipped HTML, so tests can never drift from the game.
-3. **Replay = seed + initial strategies + tick-stamped input log.**
-   Strategy changes and next-round affect the sim and are applied at
-   their tick during re-simulation; pause/resume/speed are logged too
-   (presentation-only) so the log is a faithful record of the session.
-   Verification compares a dual-lane FNV-1a hash over quantized state.
-4. **Readable heuristic AI over black-box AI.** Aggression, keep-range,
-   evasion and accuracy map to predictable behaviors (advance speed,
-   preferred distance, dodge/dash strength, shot spread), so a judge can
-   move a slider and see the effect. Presets: Balanced, Brawler, Sniper,
-   Kiter, Berserker.
-5. **Settlement is unambiguous.** KO, or 90 s timeout decided by HP;
-   equal HP (or double KO) is a draw. Wins/draws persist across rounds;
-   each round re-seeds the PRNG from `seed XOR round` so rounds differ
-   but stay reproducible.
-6. **English UI and README** for overseas judging; hash and replay badge
-   are visible without opening dev tools.
-
-## Verification (2026-12-23)
-
-- `node test.mjs` → **9 passed, 0 failed**:
-  determinism (hash `6c921f9340c396f3` after 3600 ticks), seed
-  sensitivity, replay hash equality (`6aa8d319b6b586fd`), tampered-log
-  rejection, strategy effects (Brawler mirror ends 30/0 HP vs Sniper
-  mirror 58/44), settlement (round ends at tick 1990, result recorded),
-  combat damage, multi-round replay with nextRound events, hash format.
-- **UI smoke test** (headless DOM stub driving the real page script,
-  since no browser binary is available in this environment): 180 frames
-  advanced the sim to tick 179 with a valid HUD hash; pause froze the
-  tick; single-step advanced exactly 1 tick; export produced a replay
-  JSON; import showed `✓ replay verified`; next-round and reset worked.
-- Not done: real-browser screenshot (no Chromium/Firefox in the build
-  environment). Layout is plain CSS grid + canvas; risk is low but a
-  human should eyeball it once before any submission.
-
-## Known limits
-
-- Replay transfer is copy/paste JSON, no file download/upload.
-- Hash is an equality check, not a cryptographic signature.
-- Round length is fixed at 90 s; arena layout is fixed (5 obstacles).
+- Rebuilt from the bounty brief after the first prototype (a shooter arena)
+  was found not to match it: the brief is sealed-bid delivery-order duels.
+- Engine: 30 seeded orders (size 1–5, ceiling 8–28, cost 3/unit), two legs
+  with seats swapped, fixed Seat-1 tie priority, capacity 24 reset per leg,
+  profit = bid − cost, mulberry32 determinism, 12-hex duel-log hash.
+- Five deterministic bots (Sprint, Marge, Taktik, Zufall-fix, Ledger), each
+  with a v2 tweak; strategies tuned against the round-robin so no bot is
+  winless or unbeaten (base seed 777: Marge 81W, Ledger 75W, Zufall-fix 31W,
+  Taktik 27W, Sprint 24W over 96 duels each).
+- Screens: Arena (play/pause/step), Replay (seed + hash in large type, why
+  each order was won), Leaderboard, Version comparison, Developer (bot
+  interface, custom-bot tester, log export/import verified by re-simulation).
+- Verified: `node test.mjs` 10/10; screenshots rendered in real Chrome at
+  1280×800 (cover = live duel at 67–67, replay seed/hash readable);
+  `MAKEFUN_OUTPUT_DIR=out node main.ts` writes game/, screenshots/ and a
+  644 KB dossier.json; kit `check` passes everything except transcripts,
+  which are bundled by the top-level session after subagents finish.

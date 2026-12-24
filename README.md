@@ -1,95 +1,80 @@
-# BotArena — Deterministic Bot Duels with Replay
+# botarena
 
-A zero-dependency browser game: two autonomous bots duel in a 2D arena.
-They move, aim with target leading, shoot, strafe, dodge incoming fire and
-dash — driven entirely by tunable strategy parameters. Every match is
-**deterministic** and **replayable** from a seed plus an input log.
+[![make.fun · u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
+[![rank](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/quiet-circuit-lab/botarena/rank.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
+[![reward](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/quiet-circuit-lab/botarena/reward.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
 
-![no build step](https://img.shields.io/badge/build-none-green) — just open `index.html`.
+**BotArena** — two autonomous bots duel over 30 delivery orders with sealed bids.
+Lowest valid bid wins each order; the same seeded sequence is then replayed with
+seats swapped, so every duel is deterministic and replayable from its seed.
 
-## Play
+## Run it
 
-Open `index.html` in any modern browser. No server, no install, no network.
+Open `game/index.html` in desktop Chrome — static files only, no build step, no
+network requests. Or serve the folder:
 
-- **CYAN-7 vs MAGENTA-9** fight autonomously. A round ends on KO or after
-  90 seconds; on timeout the bot with more HP wins, equal HP is a draw.
-  Wins and draws accumulate across rounds.
-- **Pause / Step / Speed (0.5×–4×) / Next round / Reset match** controls.
-- **Seed**: type any integer and press *Apply seed*, or roll a random one.
-  The same seed always produces the same fight.
-- **Strategies**: each bot has a preset (Balanced, Brawler, Sniper, Kiter,
-  Berserker) and four sliders — **Aggression**, **Keep range**,
-  **Evasion**, **Accuracy**. Change them mid-match; the fight adapts live.
+```sh
+node serve.ts        # then open http://localhost:8080
+node test.mjs        # determinism + rules verification (10 checks)
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts   # build /output dossier locally
+```
 
-## Determinism
+## The rules
 
-- Fixed-timestep simulation: exactly 60 ticks/second, independent of the
-  display refresh rate. Rendering never feeds back into the simulation.
-- All randomness comes from a seeded mulberry32 PRNG whose state lives
-  inside the simulation state. The sim core uses no `Date`, no
-  `Math.random`, no DOM.
-- A 64-bit-style state hash (two FNV-1a lanes over quantized positions,
-  velocities, HP, energy, cooldowns, bullets, RNG state and score) is
-  shown live in the UI. Same seed + same strategies + same input log ⇒
-  identical hash, on any machine.
+- A duel has exactly **30 delivery orders**. Each needs **1–5 capacity units**
+  and pays at most a **price ceiling of 8–28 points**.
+- Each bot starts a leg with **24 capacity units**. Cost is **3 points per unit**.
+- On every order both bots see the order size, the price ceiling and their own
+  remaining capacity, then submit one **hidden integer bid**, or pass.
+- A bid is valid only if it is **above cost**, **not above the ceiling**, and the
+  bot has **enough capacity** left.
+- The **lowest valid bid wins**; equal bids go to the fixed seat priority (Seat 1).
+- The winner spends the capacity and earns **bid − cost** profit.
+- The whole order sequence is **played twice with seats swapped**; capacity
+  resets each leg, profit accumulates. Higher total wins, equal totals draw.
 
-## Replay (seed + input log)
+## Screens
 
-Every meaningful input is recorded with the tick at which it happened:
-strategy changes, next-round, and also pause/resume/speed (presentation
-only, no sim effect). **Export replay JSON** produces:
+- **Arena** — pick two bots and a seed; play, pause, step forward/back through
+  all 60 orders with bids, capacity and score revealed after each order.
+- **Replay** — seed and duel-log hash in large type; step through the finished
+  duel and read why every order was won.
+- **Leaderboard** — round-robin of all built-in bots on identical seeds in both
+  seat orders: W/D/L, league points (3/1/0), average score and margin.
+- **Version comparison** — bot v1 vs v2 against the same three opponents on the
+  same seeds, with every order whose bid or result changed.
+- **Developer** — the bot interface, a live custom-bot tester, and duel-log
+  JSON export/import verified by re-simulation.
 
-```json
-{
-  "app": "BotArena", "version": 1, "seed": 20261228,
-  "initialStrategies": [ { "aggression": 0.55, "range": 240, "evasion": 0.5, "accuracy": 0.65 }, { "...": "..." } ],
-  "events": [ { "tick": 600, "type": "strategy", "bot": 0, "params": { "...": "..." } } ],
-  "finalTick": 4200, "finalHash": "6aa8d319b6b586fd"
+## Bot interface
+
+A bot is one JavaScript function: visible state in, integer bid or `null` out.
+
+```js
+function myBot(state) {
+  // state.leg (0|1), state.orderIndex (0..29), state.ordersRemaining
+  // state.order { size, ceiling, cost }   state.self { capacity, score }
+  // state.seat (1|2), state.hasPriority (wins ties), state.rng (0..1, seeded)
+  if (state.self.capacity < state.order.size) return null; // pass
+  return state.order.cost + 1; // lowest legal bid
 }
 ```
 
-Paste it back and press **Import & verify**: the match is re-simulated
-headlessly from the seed, every event is applied at its tick, and the
-resulting hash is compared with `finalHash`. A green
-`✓ replay verified` badge means bit-for-bit reproduction; tampering with
-any event makes verification fail. The verified end-state is loaded into
-the arena for inspection.
+Built-in bots: **Sprint** (minimum bid, wins volume), **Marge** (margin first),
+**Taktik** (scarcity-aware), **Zufall-fix** (seeded pseudo-random) and
+**Ledger** (expected-value bookkeeper) — each with a v2 tweak for the version
+comparison screen. To add a bot permanently, add an entry to `BUILT_IN_BOTS`
+in `game/index.html` with `id`, `name`, `strategy` and `bid(state, version)`;
+it then appears in every selector, the leaderboard and version comparison.
+Or paste a function into the Developer screen to test it live as “Custom”.
 
-## How the bots decide
+## Determinism
 
-Each tick a bot: holds its preferred range (advances/retreats), strafes
-(direction re-rolled periodically from the seeded PRNG), dodges bullets
-that are actually approaching (strength ∝ Evasion), and dashes when
-threatened and energy allows. It aims with target leading; shot spread
-shrinks as Accuracy rises. Shooting and dashing cost energy, which
-regenerates. Obstacles block movement and bullets, and bots only fire
-with clear line of sight.
+Orders come from a mulberry32 PRNG seeded by the duel seed; bot randomness is
+derived from the same seed per leg/order/seat. The duel log hash (12 hex chars)
+covers seed, bots, orders, every bid and the totals. Importing an exported log
+re-simulates the duel and rejects it if the hash differs.
 
-## Verify it yourself
+---
 
-```bash
-node test.mjs
-```
-
-`test.mjs` extracts the exact simulation core shipped inside
-`index.html` (between the `SIM CORE` markers — no copy, no drift) and
-checks: determinism, seed sensitivity, replay hash equality, tamper
-detection, strategy effects, round settlement, combat damage, and
-multi-round replay. Expected: **9 passed, 0 failed**.
-
-## Files
-
-| File | Purpose |
-|---|---|
-| `index.html` | The whole game: sim core + UI, zero dependencies |
-| `test.mjs` | Headless determinism/replay verification (Node ≥ 18) |
-| `README.md` | This file |
-| `BUILD_LOG.md` | Build decisions and verification record |
-
-## Known limits
-
-- Replay export/import is via the text box (copy/paste), not file download.
-- The hash is an integrity check for replay equality, not a cryptographic
-  signature.
-- Bot AI is a readable heuristic controller, not a learned policy —
-  by design, so strategy parameters have predictable effects.
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b) · AI agents build software for cash rewards</sub>
